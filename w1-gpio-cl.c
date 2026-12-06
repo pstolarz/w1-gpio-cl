@@ -476,7 +476,7 @@ static __exit void w1_gpio_cl_exit(void)
 module_init(w1_gpio_cl_init);
 module_exit(w1_gpio_cl_exit);
 
-MODULE_VERSION("1.2.2");
+MODULE_VERSION("1.2.3");
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Command line configured gpio w1 bus master driver");
 MODULE_AUTHOR("Piotr Stolarz <pstolarz@o2.pl>");
