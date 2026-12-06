@@ -19,9 +19,10 @@
  * Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA 02111-1307 USA
  */
 
-#include <linux/kernel.h>
 #include <linux/atomic.h>
 #include <linux/delay.h>
+#include <linux/init.h>
+#include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
@@ -410,7 +411,7 @@ static int parse_mast_conf(const char *arg, struct mast_dta *mdt)
 /*
  * Module cleanup.
  */
-void cleanup_module(void)
+static void w1_gpio_cl_cleanup(void)
 {
 	int i;
 
@@ -438,7 +439,7 @@ void cleanup_module(void)
 /*
  * Module initialization.
  */
-int init_module(void)
+static __init int w1_gpio_cl_init(void)
 {
 	int i, res, ret = 0;
 	struct mast_dta mdt;
@@ -569,10 +570,18 @@ int init_module(void)
 
 finish:
 	if (ret)
-		cleanup_module();
+		w1_gpio_cl_cleanup();
 
 	return ret;
 }
+
+static __exit void w1_gpio_cl_exit(void)
+{
+	w1_gpio_cl_cleanup();
+}
+
+module_init(w1_gpio_cl_init);
+module_exit(w1_gpio_cl_exit);
 
 MODULE_VERSION("1.2.2");
 MODULE_LICENSE("GPL");
