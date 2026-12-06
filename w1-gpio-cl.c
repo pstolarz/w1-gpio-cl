@@ -19,7 +19,6 @@
  * Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA 02111-1307 USA
  */
 
-#include <linux/atomic.h>
 #include <linux/delay.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
@@ -52,25 +51,6 @@
 # define GPIOF_OPEN_DRAIN 0
 #endif
 
-/*
- * If CONFIG_COUNT_GPIO_REF is set, the module maintains bus-active-ref-counter
- * to avoid removing the driver and cleaning up its resources while w1 bus
- * activities are still in progress. Albeit such protection is justified from
- * the cleanup-run race point of view, its cost is rather high - each GPIO
- * access operation is provided with an extra atomic counter check.
- * On the other hand, module cleaning up process is usually performed while
- * circumstances the driver runs on are "clean and stable", which means GPIO
- * activities (derived from w1 operations on the bus) are rather uncommon to
- * occur. For this reason it seems to be justified to sacrifice this extra
- * anti-race condition avoidance cost on behalf of faster GPIO operations
- * (which may be crucial for slower platforms).
- * For this reason setting CONFIG_COUNT_GPIO_REF is not recommended but it
- * may still be useful for some module cleanup related experiments.
- */
-#if defined(CONFIG_COUNT_GPIO_REF) && CONFIG_COUNT_GPIO_REF
-# define USE_COUNT_GPIO_REF
-#endif
-
 /* Makefile auto-generated (CONFIG_W1_MAST_MAX dependant) */
 #include "gen-mast.h"
 
@@ -98,88 +78,13 @@ struct mast_dta
 static int n_mast;
 static struct mast_dta mast_dtas[CONFIG_W1_MAST_MAX];
 
-#ifdef USE_COUNT_GPIO_REF
-static atomic_t ref_cnt = ATOMIC_INIT(0);
-
-/*
- * Increase bus-active-ref-counter by one if not already in the cleanup state
- * (the function returns 'false' while in this state). Resulted counter value
- * is > 0 which forbids module cleanup process to start (function returns
- * 'true' in this case and requires decreasing the counter by dec_ref_cnt()
- * subsequently).
- */
-static bool inc_ref_cnt(void)
-{
-	int cnt = atomic_read(&ref_cnt);
-
-	do {
-		if (cnt < 0)
-			return false;
-
-		/* cnt >= 0 at this point */
-	} while (!atomic_try_cmpxchg_relaxed(&ref_cnt, &cnt, cnt + 1));
-
-	return true;
-}
-
-/*
- * Decrease bus-active-ref-counter by one if not already in the cleanup state.
- * If resulted counter value is 0 module cleanup process is allowed to start.
- */
-static void dec_ref_cnt(void)
-{
-	int cnt = atomic_read(&ref_cnt);
-
-	do {
-		if (cnt < 0)
-			break;
-
-		/* cnt >= 0 at this point */
-	} while (!atomic_try_cmpxchg_relaxed(
-		&ref_cnt, &cnt, (cnt >= 1 ? cnt - 1 : 0)));
-}
-
-/*
- * Starts module cleanup process. The routine blocks until the cleanup process
- * is started.
- */
-static void cleanup_start(void)
-{
-	int cnt;
-
-	do {
-		while ((cnt = atomic_read(&ref_cnt)) > 0) {
-			/* yield until finishing activities on the bus */
-			cond_resched();
-		}
-
-		if (cnt < 0)
-			break;
-
-		/* cnt == 0 at this point */
-	} while (!atomic_try_cmpxchg_relaxed(&ref_cnt, &cnt, -1));
-}
-#else /* !USE_COUNT_GPIO_REF*/
-static inline bool inc_ref_cnt(void) { return true; }
-static inline void dec_ref_cnt(void) {}
-static inline void cleanup_start(void) {}
-#endif
-
 /*
  * w1 bus master bit read callback.
  */
 static u8 w1_read_bit(void *data)
 {
 	struct mast_dta *mdt = (struct mast_dta*)data;
-
-	/* "normal state" of an open-drain medium is high */
-	u8 ret = 1;
-
-	if (inc_ref_cnt()) {
-		ret = (gpio_get_value(mdt->gdt) ? 1 : 0);
-		dec_ref_cnt();
-	}
-	return ret;
+	return (gpio_get_value(mdt->gdt) ? 1 : 0);
 }
 
 /*
@@ -189,13 +94,10 @@ static void w1_write_bit(void *data, u8 bit)
 {
 	struct mast_dta *mdt = (struct mast_dta*)data;
 
-	if (inc_ref_cnt()) {
-		if (bit) {
-			gpio_direction_input(mdt->gdt);
-		} else {
-			gpio_direction_output(mdt->gdt, 0);
-		}
-		dec_ref_cnt();
+	if (bit) {
+		gpio_direction_input(mdt->gdt);
+	} else {
+		gpio_direction_output(mdt->gdt, 0);
 	}
 }
 
@@ -229,10 +131,7 @@ static void _w1_bitbang_pullup(void *data, u8 on)
  */
 static void w1_bitbang_pullup(void *data, u8 on)
 {
-	if (inc_ref_cnt()) {
-		_w1_bitbang_pullup(data, on);
-		dec_ref_cnt();
-	}
+	_w1_bitbang_pullup(data, on);
 }
 #else /* !USE_W1_BITBANG_PULLUP */
 /*
@@ -242,16 +141,13 @@ static u8 w1_set_pullup(void *data, int pullup_duration)
 {
 	struct mast_dta *mdt = (struct mast_dta*)data;
 
-	if (inc_ref_cnt()) {
-		if (pullup_duration)
-			mdt->pudur = pullup_duration;
-		else {
-			_w1_bitbang_pullup(data, 1);
-			msleep(mdt->pudur);
-			_w1_bitbang_pullup(data, 0);
-			mdt->pudur = 0;
-		}
-		dec_ref_cnt();
+	if (pullup_duration)
+		mdt->pudur = pullup_duration;
+	else {
+		_w1_bitbang_pullup(data, 1);
+		msleep(mdt->pudur);
+		_w1_bitbang_pullup(data, 0);
+		mdt->pudur = 0;
 	}
 	return 0;
 }
@@ -414,9 +310,6 @@ static int parse_mast_conf(const char *arg, struct mast_dta *mdt)
 static void w1_gpio_cl_cleanup(void)
 {
 	int i;
-
-	cleanup_start();
-	/* cleanup safely started (no more gpio access allowed hereafter) */
 
 	for (i = 0; i < n_mast; i++) {
 		if (GPIO_VALID(mast_dtas[i].gdt)) {
